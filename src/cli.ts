@@ -17,6 +17,7 @@ const commands = {
   diff: ["terms", "tape", "new-tape", "width"],
   "check-confirmations": ["terms", "tape", "width", "confirmations"],
   inspect: ["terms", "tape", "width", "bid", "dealer"],
+  pools: ["terms", "tape", "width", "out"],
 } as const;
 
 class Flags {
@@ -179,7 +180,25 @@ export async function run(args: string[]): Promise<{ data: unknown; code: number
       }
       return good({ dealer, bid: key, evidence, award: review.settlement.lines.find(row => row.dealer === dealer && row.bid === key) ?? null });
     }
+    case "pools": {
+      const payload = {
+        tender: review.tender,
+        ready: review.ready,
+        blockers: review.book.linkBlockers,
+        links: review.book.links,
+        pools: review.book.pools,
+        waits: review.book.waits,
+        ledger: review.book.quotaLedger,
+      };
+      const out = flags.optional("out");
+      if (out) {
+        await writeNew(out, JSON.stringify(payload, null, 2) + "\n");
+        return good({ ready: payload.ready, pools: payload.pools.length, out });
+      }
+      return good(payload);
+    }
   }
+  throw new Error("unreachable command: " + raw);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   run(process.argv.slice(2)).then(({ data, code }) => {

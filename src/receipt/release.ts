@@ -86,6 +86,8 @@ export interface BatchReceipt {
   termsSha256: string;
   inputs: Book["envelopes"];
   approvedBookSha256: string;
+  links: Book["links"];
+  pools: Book["pools"];
   tranches: { tranche: string; demand: number; units: number; cutoff: number | null; unsold: number }[];
   settlement: Settlement;
   sha256: string;
@@ -100,7 +102,15 @@ export function issue(review: Review): BatchReceipt {
     tender: review.tender,
     termsSha256: review.termsSha256,
     inputs: review.book.envelopes,
-    approvedBookSha256: sha256(stable({ active: review.book.active, decisions: review.book.decisions })),
+    approvedBookSha256: sha256(stable({
+      active: review.book.active,
+      decisions: review.book.decisions,
+      links: review.book.links,
+      pools: review.book.pools,
+      waits: review.book.waits,
+    })),
+    links: review.book.links,
+    pools: review.book.pools,
     tranches: review.tranches.map(t => ({ tranche: t.tranche, demand: t.demand, units: t.awards,
       cutoff: t.cutoff, unsold: t.remaining })),
     settlement: review.settlement,
@@ -109,7 +119,7 @@ export function issue(review: Review): BatchReceipt {
 }
 
 const receiptKeys = ["version", "tender", "termsSha256", "inputs", "approvedBookSha256",
-  "tranches", "settlement", "sha256"];
+  "links", "pools", "tranches", "settlement", "sha256"];
 
 export function verify(review: Review, receipt: unknown): { valid: boolean; differences: string[] } {
   if (!review.ready) {

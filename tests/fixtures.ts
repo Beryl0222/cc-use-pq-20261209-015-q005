@@ -25,6 +25,12 @@ export function drop(name: string, revision: number, at: number, note = ""): str
   return ["DROP", name, String(revision), String(at), note];
 }
 
+export function link(
+  noticeId: string, at: number, memberA: string, memberB: string, limit: number, note = "",
+): string[] {
+  return ["LINK", noticeId, String(at), memberA, memberB, String(limit), note];
+}
+
 export function head(dealer = "Amber", envelope = "Batch"): Header {
   return { version: 1, tender: "demo", dealer, envelope };
 }

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { amber, birch, cedar, drop, terms } from "./fixtures.js";
+import { amber, birch, cedar, drop, link, terms } from "./fixtures.js";
 
 const cli = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const temp = await mkdtemp(join(tmpdir(), "tender-integration-"));
@@ -102,7 +102,63 @@ try {
   assert.match(invoke(2, "issue", ...args, "--out", join(temp, "partial.json")).error, /incomplete/);
   assert.deepEqual(invoke(3, "verify", ...args, "--receipt", output).differences, ["source_not_ready"]);
 
-  console.log("分块原件、修订撤回、不同期限尾差分配、确认回执及残缺文件拦截通过");
+  // 关联机构中途生效：Amber 与 Cedar 自时刻 200 起共用限额 180。
+  const linkNotice = await written("LinkNotice", "Amber",
+    [link("Merge1", 200, "Amber", "Cedar", 180, "午间生效;共用限额")], "Affil");
+  const linkA = await written("LinkA", "Amber", [
+    ["BID", "la1", "1", "Short", "120", "50", "100", "切换前已回执"],
+    ["BID", "laNew", "1", "Short", "30", "55", "200", "切换时新增"],
+  ], "LinkBatch");
+  const linkC = await written("LinkC", "Cedar", [
+    ["BID", "lc1", "1", "Short", "80", "60", "120", ""],
+    ["DROP", "lc1", "2", "200", "切换时撤回"],
+    ["BID", "lc2", "1", "Short", "60", "61", "200", "扩容等待"],
+  ], "LinkBatch");
+  const linkArgs = ["--terms", rules,
+    ...[linkNotice, linkA, linkC].flatMap(({ label, path }) => ["--tape", label + "=" + path])];
+  const linkWhole = invoke(0, "replay", ...linkArgs);
+  const linkByByte = invoke(0, "replay", ...linkArgs, "--width", "1");
+  assert.deepEqual(linkByByte, linkWhole);
+  assert.equal(linkWhole.ready, true);
+  const linkPool = linkWhole.book.pools[0];
+  assert.equal(linkPool.key, "Amber+Cedar");
+  assert.deepEqual([linkPool.effectiveAt, linkPool.limit, linkPool.used, linkPool.remaining],
+    [200, 180, 150, 30]);
+  assert.deepEqual(linkPool.memberUsage, [
+    { dealer: "Amber", beforeSwitch: 120, used: 150, delta: 30, released: 0, consumed: 30 },
+    { dealer: "Cedar", beforeSwitch: 80, used: 0, delta: -80, released: 80, consumed: 0 },
+  ]);
+  assert.deepEqual(linkPool.waits.map((w: { bidId: string; status: string }) => [w.bidId, w.status]),
+    [["laNew", "promoted"], ["lc2", "waiting"]]);
+  assert.equal(linkPool.sameTimeReuse.length, 1);
+  assert.deepEqual(
+    [linkPool.sameTimeReuse[0].releasedBy.dealer, linkPool.sameTimeReuse[0].releasedBy.bid,
+      linkPool.sameTimeReuse[0].amount, linkPool.sameTimeReuse[0].usedBy.dealer,
+      linkPool.sameTimeReuse[0].usedBy.bid],
+    ["Cedar", "lc1", 30, "Amber", "laNew"]);
+  const poolsView = invoke(0, "pools", ...linkArgs, "--width", "7");
+  assert.equal(poolsView.ready, true);
+  assert.equal(poolsView.pools[0].remaining, 30);
+  assert.equal(invoke(0, "compare", ...linkArgs, "--widths", "1,7,4096").same, true);
+  const linkReceipt = join(temp, "link-signed.json");
+  const linkStamped = invoke(0, "issue", ...linkArgs, "--out", linkReceipt, "--width", "5");
+  assert.deepEqual(invoke(0, "verify", ...linkArgs, "--receipt", linkReceipt, "--width", "11"),
+    { valid: true, differences: [] });
+  assert.equal(linkStamped.sha256, JSON.parse(await readFile(linkReceipt, "utf8")).sha256);
+
+  // 同一时段两份相斥通知（合并限额 180 与 220）：任一份都不得自动生效，且禁止签发。
+  const clashN1 = await written("ClashN1", "Amber", [link("L1", 200, "Amber", "Cedar", 180)], "Clash1");
+  const clashN2 = await written("ClashN2", "Cedar", [link("L2", 200, "Amber", "Cedar", 220)], "Clash2");
+  const clashArgs = ["--terms", rules,
+    ...[clashN1, clashN2, linkA, linkC].flatMap(({ label, path }) => ["--tape", label + "=" + path])];
+  const clashView = invoke(0, "replay", ...clashArgs);
+  assert.equal(clashView.ready, false);
+  assert.ok(clashView.book.linkBlockers.some((code: string) => code.includes("link_time_conflict")));
+  assert.equal(clashView.book.pools[0].state, "conflicted");
+  const clashIssue = invoke(2, "issue", ...clashArgs, "--out", join(temp, "clash-issue.json"));
+  assert.match(clashIssue.error, /conflicting/);
+
+  console.log("分块原件、修订撤回、不同期限尾差分配、确认回执、残缺文件拦截与关联机构共用限额核对通过");
 } finally {
   await rm(temp, { recursive: true, force: true });
 }

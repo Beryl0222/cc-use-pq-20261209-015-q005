@@ -19,6 +19,26 @@ export type Operation = (KeyFields &
   ({ type: "bid"; tranche: string; units: number; rate: number } | { type: "drop" })) &
   { source: SourceSpan };
 
+/**
+ * 关联机构生效通知。`at` 是通知指定的共用限额生效时刻（演练日相对毫秒），
+ * `members` 是归属的两家申报成员（按标识符排序后的规范顺序），`limit` 是合并后限额。
+ */
+export interface NoticeRecord {
+  type: "link";
+  noticeId: string;
+  at: number;
+  memberA: string;
+  memberB: string;
+  limit: number;
+  note: string;
+  source: SourceSpan;
+}
+
+export type TapeRecord = Operation | NoticeRecord;
+
+/** 关联通知的行标签；LINK 为规范标签，其余为兼容别名，列布局完全一致。 */
+export const LINK_TAGS = new Set(["LINK", "NOTICE", "AFFILIATION", "AFFIL", "AFF", "ASSOCIATION", "ASSOC", "MERGE", "POOL"]);
+
 export interface Header {
   version: 1;
   tender: string;
@@ -31,7 +51,7 @@ export interface Envelope {
   file: string;
   digest: string;
   bytes: number;
-  records: Operation[];
+  records: TapeRecord[];
   complete: boolean;
   faults: { code: string; source: SourceSpan | null; message?: string }[];
 }
@@ -86,10 +106,56 @@ function parseOperation(columns: string[], source: SourceSpan): Operation {
   }
 }
 
+/**
+ * 规范布局：`LINK;通知编号;生效时刻;成员甲;成员乙;共用限额;备注`（7 列）。
+ * 同时接受无备注的 6 列写法，以及与 BID 同构、把修订序号放在第 3 列的 8 列写法
+ * `LINK;通知编号;修订序号;生效时刻;成员甲;成员乙;共用限额;备注`。
+ * 成员是否为在册机构由 book 层对照 terms 核对；这里只做词法与取值域校验。
+ */
+function parseNotice(columns: string[], source: SourceSpan): NoticeRecord {
+  let idAt = 1;
+  let atIndex = 2;
+  let aIndex = 3;
+  let bIndex = 4;
+  let limitIndex = 5;
+  let noteIndex = 6;
+  if (columns.length === 8) {
+    numeric(columns[2], "notice revision", 1, 10_000_000);
+    atIndex = 3;
+    aIndex = 4;
+    bIndex = 5;
+    limitIndex = 6;
+    noteIndex = 7;
+  } else if (columns.length === 6) {
+    noteIndex = -1;
+  } else {
+    expectWidth(columns, 7);
+  }
+  const note = noteIndex >= 0 ? columns[noteIndex] : "";
+  if (note.includes("\0") || Buffer.byteLength(note) > 4096) {
+    throw new Error("invalid operator note");
+  }
+  const memberA = id(columns[aIndex], "notice member");
+  const memberB = id(columns[bIndex], "notice member");
+  if (memberA === memberB) {
+    throw new Error("affiliation notice must name two distinct members");
+  }
+  return {
+    type: "link",
+    noticeId: id(columns[idAt], "notice ID"),
+    at: numeric(columns[atIndex], "effective time", 0, LIMIT_TIME),
+    memberA,
+    memberB,
+    limit: numeric(columns[limitIndex], "shared limit", 1, LIMIT_QUANTITY),
+    note,
+    source,
+  };
+}
+
 export class EnvelopeReader {
   private bodyHash = createHash("sha256");
   private sourceHash = createHash("sha256");
-  private readonly records: Operation[] = [];
+  private readonly records: TapeRecord[] = [];
   private readonly faults: Envelope["faults"] = [];
   private readonly parser: TapeDecoder;
   private header: Header | null = null;
@@ -141,7 +207,8 @@ export class EnvelopeReader {
     }
     this.bodyHash.update(raw);
     try {
-      this.records.push(parseOperation(columns, source));
+      this.records.push(LINK_TAGS.has(columns[0]) ? parseNotice(columns, source)
+        : parseOperation(columns, source));
     } catch (error) {
       this.fault("operation", source, (error as Error).message);
     }
